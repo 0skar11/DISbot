@@ -1,8 +1,9 @@
 # Gemini room
 
 A chat room where the bot answers with Google Gemini (owner's request of 2026-11-24). Code:
-`src/services/gemini/` (room, client, tools, text), config `src/config/geminiRoom.js`, wired in
-`src/events/messageCreate.js`, tests `tests/geminiRoom.test.js`.
+`src/services/gemini/` (room, engine, rooms, client, tools, text), config `src/config/geminiRoom.js`, wired in
+`src/events/messageCreate.js`, tests `tests/geminiRoom.test.js`. The owners-only assistant room (GH #332) is the
+second kind of Gemini room: `docs/assistant-room.md`.
 
 ## Turning it on
 
@@ -13,6 +14,7 @@ A chat room where the bot answers with Google Gemini (owner's request of 2026-11
   `gemini-2.5-pro` / `gemini-2.5-flash` are deprecated). The model must support function calling.
 - The default room is Zenith's `1570728122259611779`. In any server an owner (`src/config/serverOwners.js`) can
   use `/gemini-room set [channel]`, `/gemini-room off` and `/gemini-room status`; it only changes that server.
+  `/gemini-room assistant set|off|status` does the same for the assistant room; one channel is never both.
 
 ## What it does
 
@@ -41,6 +43,6 @@ A chat room where the bot answers with Google Gemini (owner's request of 2026-11
 ## Limits
 
 5 answers a minute per member (one notice, then silence), 30 a minute for the whole bot, 4 at once and one at a
-time per member, 1500 characters in, 20 seconds per answer. Gemini's safety filters are on
+time per member, 1500 characters in, 30 seconds per answer (shared with the assistant room). Gemini's safety filters are on
 (`BLOCK_MEDIUM_AND_ABOVE`). Nothing is retried: after a 429 (or its Retry-After), a 5xx, a timeout or a refused
 key the bot leaves Gemini alone for a while and answers with a short Arabic apology.

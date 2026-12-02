@@ -80,8 +80,8 @@ export function resolveGuildTextChannel(guild, raw) {
   return { error: matches.length ? 'ambiguous_channel' : 'channel_not_found' };
 }
 
-/** The channel, when both the author of `message` and the bot may view it and send there. */
-async function checkPostTarget(message, raw) {
+/** The channel, when both the author of `message` and the bot may view it and send there (the assistant room uses it too). */
+export async function checkPostTarget(message, raw) {
   const found = resolveGuildTextChannel(message.guild, raw);
   if (found.error) return found;
   const member = message.member || await quietly(() => message.guild.members.fetch(message.author.id));

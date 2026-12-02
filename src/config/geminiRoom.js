@@ -1,7 +1,8 @@
 // geminiRoom.js — the Gemini chat room (owner's request of 2026-11-24, docs/gemini-room.md).
 //
 // In a server's Gemini room the bot answers a normal message with Google Gemini only when it is mentioned or replied to. GEMINI_API_KEY turns it
-// on (no key = off, with one warning in the log); GEMINI_MODEL picks the model. The rooms below are the
+// on (no key = off, with one warning in the log); GEMINI_MODEL picks the model. The same key and model run the owners'
+// assistant room (GH #332, docs/assistant-room.md, ASSISTANT_DEFAULT_ROOMS below). The rooms below are the
 // defaults; an owner can set or turn off the room of any server with `/gemini-room` (saved in the database
 // under GEMINI_ROOMS_DB_KEY, which wins over these defaults). Works in every server (all-servers rule).
 
@@ -12,6 +13,18 @@ export const GEMINI_DEFAULT_ROOMS = Object.freeze({
 });
 
 export const GEMINI_ROOMS_DB_KEY = 'gemini:rooms';
+
+/**
+ * Server ID -> its assistant room (channel ID): the owners' private AI assistant (GH #332, docs/assistant-room.md).
+ * Only the owners are answered there. `/gemini-room assistant set|off` changes it per server (saved under
+ * ASSISTANT_ROOMS_DB_KEY, which wins over these defaults).
+ */
+export const ASSISTANT_DEFAULT_ROOMS = Object.freeze({
+  // Zenith
+  '1569932761471524874': '1574005193706832043',
+});
+
+export const ASSISTANT_ROOMS_DB_KEY = 'gemini:assistant-rooms';
 
 // The newest stable Flash model on 2026-11-24 (gemini-2.5-pro and gemini-2.5-flash are deprecated and get
 // rerouted on 2026-12-01). Flash keeps the short answers well inside the 20 second limit.
@@ -34,6 +47,17 @@ export const GEMINI_LIMITS = Object.freeze({
   maxToolCalls: 2, // tool calls run for one owner message
   confirmMs: 2 * 60_000, // how long the owner's confirm button works
   roomsCacheMs: 5 * 60_000,
+});
+
+// The assistant room uses GEMINI_LIMITS too (rate limits, input cap, timeouts, pauses); these are its own extras.
+export const ASSISTANT_LIMITS = Object.freeze({
+  maxToolRounds: 3, // rounds of tool calls for one owner message (for example a read, then an action)
+  maxToolCalls: 6, // tool calls for one owner message, every round together
+  knowledgeMaxChars: 14_000, // the features overview and the command list in the system prompt
+  toolOutputMaxChars: 3_000, // one read tool's answer to Gemini
+  listMax: 40, // roles or channels in one list
+  contextMessages: 8, // earlier owner / bot messages of the room sent with the question
+  contextCharsEach: 400,
 });
 
 const MODEL_ID = /^[a-z0-9][a-z0-9._-]{1,79}$/u;

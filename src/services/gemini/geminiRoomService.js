@@ -12,201 +12,28 @@
 // word and `afk` go on to the usual handlers and get no Gemini answer. Any other message is Gemini's alone:
 // messageCreate stops there, so no auto-reply or command word answers it a second time.
 //
-// Limits (GEMINI_LIMITS): 5 answers a minute per member, 30 a minute for the whole bot, 4 at once, 1500
-// characters in, 20 seconds for an answer. Nothing is retried, and after a 429, a server error or a timeout
-// Gemini is left alone for a while. A failure gets a short Arabic answer; nothing here throws.
+// The same step runs the owners' assistant room (assistantRoomService.js, docs/assistant-room.md): a message in a
+// server's assistant room goes there instead, and only the owners are answered in it.
+//
+// Limits (GEMINI_LIMITS, geminiEngine.js): 5 answers a minute per member, 30 a minute for the whole bot, 4 at once,
+// 1500 characters in, 30 seconds for an answer. After a 429, a server error or a timeout Gemini is left alone for a
+// while. A failure gets a short Arabic answer; nothing here throws.
 
-import { getCommandPrefix } from '../../config/bot.js';
 import { isServerOwner } from '../../config/serverOwners.js';
-import { GEMINI_DEFAULT_ROOMS, GEMINI_LIMITS, GEMINI_ROOMS_DB_KEY, geminiApiKey, geminiFallbackModel, geminiModel } from '../../config/geminiRoom.js';
-import { getGuildConfig } from '../config/guildConfig.js';
+import { GEMINI_LIMITS, geminiApiKey, geminiModel } from '../../config/geminiRoom.js';
 import { logger } from '../../utils/logger.js';
-import { GEMINI_SAFETY_SETTINGS, generateContent, listChatModels, readAnswer } from './geminiClient.js';
+import { GEMINI_SAFETY_SETTINGS } from './geminiClient.js';
+import {
+  GEMINI_REPLIES, createAsker, pauseAfter, prefixesOf, questionOf, quietly, recentRoomMessages, sendAnswer, startTyping,
+  stateOf, takeSlot,
+} from './geminiEngine.js';
+import { getGeminiRoom } from './geminiRooms.js';
 import { anonymizeForPrompt, clip, splitMessage, stripMentions } from './geminiText.js';
 import { GEMINI_TOOL_DECLARATIONS, armConfirmation, confirmationPreview, confirmationRow, runGeminiTool } from './geminiTools.js';
+import { handleAssistantRoomMessage, isAssistantRoomMessage } from './assistantRoomService.js';
 
-export const GEMINI_REPLIES = Object.freeze({
-  error: 'معلش، حصلت مشكلة وأنا بجهز الرد 🙏 جرب تاني كمان شوية.',
-  blocked: 'معلش، مقدرش أرد على الكلام ده.',
-  slow: '⏳ براحة شوية، استنى دقيقة وابعت تاني.',
-  busy: '⏳ عليا ضغط دلوقتي، جرب كمان شوية.',
-  tooLong: `رسالتك طويلة شوية، اختصرها لحد ${GEMINI_LIMITS.maxInputChars} حرف.`,
-});
-
-// 02_commandFeedback.js runs the trust words in every channel (and marks the message it took).
-const TRUST_WORDS = new Set(['trust', 'untrust', 'تراست', 'انتراست']);
-const TRUST_MARKER = '__titanbot_trust_handled__';
-// A command for a bot: `!play`, `-p`, `$bal`, `?help`, `/imagine`, `.rank`, `>top`.
-const COMMAND_PREFIXED = /^[!?$%&+\-./;=>^]{1,2}[\p{L}\p{N}]/u;
-const AFK_WORD = /^(?:afk|افك|أفك)(?:\s|$)/iu;
-const LEADING_MENTION = /^<@!?(\d{17,20})>\s*/u;
-const SNOWFLAKE = /^\d{17,20}$/u;
-const TYPING_EVERY_MS = 8_000;
-const READ_RETRY_MS = 30_000;
-const NO_CLIENT = {};
-
-const quietly = async (run) => {
-  try {
-    return await run();
-  } catch {
-    return null;
-  }
-};
-
-const keyOf = (client) => (client && typeof client === 'object' ? client : NO_CLIENT);
-
-// ---- Which channel is the room ----------------------------------------------------------------------------
-
-const roomCaches = new WeakMap();
-
-function normalizeRooms(stored) {
-  const rooms = {};
-  if (!stored || typeof stored !== 'object' || Array.isArray(stored)) return rooms;
-  for (const [guildId, channelId] of Object.entries(stored)) {
-    if (!SNOWFLAKE.test(guildId)) continue;
-    if (channelId === null) rooms[guildId] = null;
-    else if (SNOWFLAKE.test(String(channelId))) rooms[guildId] = String(channelId);
-  }
-  return rooms;
-}
-
-async function readSavedRooms(client) {
-  if (typeof client?.db?.get !== 'function') return {};
-  try {
-    return normalizeRooms(await client.db.get(GEMINI_ROOMS_DB_KEY, {}));
-  } catch (error) {
-    logger.warn(`Gemini room: could not read the saved rooms: ${error?.message}`);
-    return null;
-  }
-}
-
-/** The rooms an owner saved (server ID -> channel ID, or null for "off"), cached for a few minutes. */
-async function savedRooms(client) {
-  const key = keyOf(client);
-  const now = Date.now();
-  const cached = roomCaches.get(key);
-  if (cached && now - cached.loadedAt < GEMINI_LIMITS.roomsCacheMs) return cached.loading || cached.rooms;
-  const entry = { loadedAt: now, rooms: cached?.rooms || {}, loading: null };
-  entry.loading = readSavedRooms(client).then((rooms) => {
-    if (rooms) entry.rooms = rooms;
-    else entry.loadedAt = now - GEMINI_LIMITS.roomsCacheMs + READ_RETRY_MS;
-    entry.loading = null;
-    return entry.rooms;
-  });
-  roomCaches.set(key, entry);
-  return entry.loading;
-}
-
-/** This server's room: `{ channelId, source }`, source 'saved' (by an owner), 'default' or 'none'. */
-export async function getGeminiRoom(client, guildId) {
-  const id = String(guildId ?? '');
-  const rooms = await savedRooms(client);
-  if (Object.hasOwn(rooms, id)) return { channelId: rooms[id], source: 'saved' };
-  const channelId = GEMINI_DEFAULT_ROOMS[id] ?? null;
-  return { channelId, source: channelId ? 'default' : 'none' };
-}
-
-/** Saves `channelId` as the room of server `guildId`; null turns the room off there (a default room too). */
-export async function setGeminiRoom(client, guildId, channelId) {
-  const id = String(guildId ?? '');
-  const value = channelId === null ? null : String(channelId ?? '');
-  if (!SNOWFLAKE.test(id) || (value !== null && !SNOWFLAKE.test(value))) throw new Error('Invalid server or channel ID');
-  if (typeof client?.db?.get !== 'function' || typeof client?.db?.set !== 'function') throw new Error('No database');
-  const rooms = normalizeRooms(await client.db.get(GEMINI_ROOMS_DB_KEY, {}));
-  if (value === null && !GEMINI_DEFAULT_ROOMS[id]) delete rooms[id];
-  else rooms[id] = value;
-  await client.db.set(GEMINI_ROOMS_DB_KEY, rooms);
-  roomCaches.set(keyOf(client), { loadedAt: Date.now(), rooms, loading: null });
-  return getGeminiRoom(client, id);
-}
-
-// ---- Limits ------------------------------------------------------------------------------------------------
-
-const states = new WeakMap();
-
-function stateOf(client) {
-  const key = keyOf(client);
-  let state = states.get(key);
-  if (!state) {
-    state = { users: new Map(), global: [], inFlight: new Set(), noticed: new Map(), pausedUntil: 0, warnedNoKey: false, warnedKey: false };
-    states.set(key, state);
-  }
-  return state;
-}
-
-function recent(times, now) {
-  while (times.length && times[0] <= now - GEMINI_LIMITS.windowMs) times.shift();
-  return times;
-}
-
-// One notice a minute per member: someone who keeps sending is not answered over and over.
-function refuse(state, userId, reason, now) {
-  if ((state.noticed.get(userId) ?? 0) > now) return { ok: false, notify: false, reason };
-  if (state.noticed.size > 1000) {
-    for (const [id, until] of state.noticed) if (until <= now) state.noticed.delete(id);
-  }
-  state.noticed.set(userId, now + GEMINI_LIMITS.windowMs);
-  return { ok: false, notify: true, reason };
-}
-
-function takeSlot(state, userId, now) {
-  recent(state.global, now);
-  if (state.users.size > 1000) {
-    for (const [id, times] of state.users) if (!recent(times, now).length) state.users.delete(id);
-  }
-  const mine = recent(state.users.get(userId) || [], now);
-  // One answer at a time per member; a message sent meanwhile is left alone.
-  if (state.inFlight.has(userId)) return { ok: false, notify: false, reason: 'slow' };
-  if (mine.length >= GEMINI_LIMITS.perUserPerMinute) return refuse(state, userId, 'slow', now);
-  if (state.pausedUntil > now || state.global.length >= GEMINI_LIMITS.globalPerMinute
-    || state.inFlight.size >= GEMINI_LIMITS.maxConcurrent) return refuse(state, userId, 'busy', now);
-  mine.push(now);
-  state.users.set(userId, mine);
-  state.global.push(now);
-  state.inFlight.add(userId);
-  return { ok: true };
-}
-
-/** No retries: after a refusal or an outage nobody's message goes to Gemini for a while. */
-function pauseAfter(state, error, now, log) {
-  let pauseMs = 0;
-  if (error?.kind === 'http' && error.status === 429) pauseMs = Math.max(60_000, error.retryAfterMs ?? 0);
-  else if (error?.kind === 'http' && (error.status === 401 || error.status === 403)) {
-    pauseMs = 10 * 60_000;
-    if (!state.warnedKey) {
-      state.warnedKey = true;
-      log.warn(`Gemini room: Gemini refused the API key (HTTP ${error.status}); check GEMINI_API_KEY.`);
-    }
-  } else if (error?.kind === 'http' && error.status >= 500) pauseMs = 15_000;
-  else if (error?.kind === 'timeout' || error?.kind === 'network') pauseMs = 10_000;
-  if (pauseMs) state.pausedUntil = Math.max(state.pausedUntil, now + pauseMs);
-}
-
-// ---- The question and its context --------------------------------------------------------------------------
-
-async function prefixesOf(message, client, options) {
-  if (Array.isArray(options.prefixes)) return options.prefixes;
-  const config = await quietly(() => getGuildConfig(client, message.guild.id));
-  return [config?.prefix, getCommandPrefix()].filter((prefix) => typeof prefix === 'string' && prefix.trim());
-}
-
-const isCommandText = (text, prefixes) => COMMAND_PREFIXED.test(text) || prefixes.some((prefix) => text.startsWith(prefix));
-
-function isBotUser(message, userId) {
-  return Boolean(message.mentions?.users?.get?.(userId)?.bot || message.guild?.members?.cache?.get?.(userId)?.user?.bot);
-}
-
-/** The text Gemini should answer, or null when the message is not for Gemini (a command, a trust word, ...). */
-function questionOf(message, client, prefixes) {
-  let text = String(message.content ?? '').trim();
-  if (!text || text === TRUST_MARKER) return null;
-  const leading = text.match(LEADING_MENTION);
-  if (leading && leading[1] === String(client?.user?.id ?? '')) text = text.slice(leading[0].length).trim();
-  else if (leading && isBotUser(message, leading[1])) return null; // `@OtherBot play ...` is for that bot
-  if (!text || isCommandText(text, prefixes)) return null;
-  if (TRUST_WORDS.has(text.split(/\s+/u, 1)[0].toLowerCase()) || AFK_WORD.test(text)) return null;
-  return text;
-}
+export { GEMINI_REPLIES } from './geminiEngine.js';
+export { getGeminiRoom, setGeminiRoom } from './geminiRooms.js';
 
 /**
  * True when the message mentions the bot directly (an @everyone/@here or role ping does not count) or is a
@@ -221,23 +48,6 @@ async function isAddressedToBot(message, client) {
   if (!referenceId) return false;
   const replied = await quietly(() => message.fetchReference?.());
   return String(replied?.author?.id ?? '') === botId;
-}
-
-/** The room's last few messages before `message` (this channel only), oldest first. */
-async function roomContext(message, client, prefixes) {
-  const { contextMessages, contextMaxAgeMs } = GEMINI_LIMITS;
-  const fetched = await quietly(() => message.channel.messages.fetch({ limit: contextMessages + 4, before: message.id }));
-  const botId = String(client?.user?.id ?? '');
-  const since = (message.createdTimestamp || Date.now()) - contextMaxAgeMs;
-  return [...(fetched?.values?.() ?? [])]
-    .filter((earlier) => earlier && earlier.id !== message.id && !earlier.system && (earlier.createdTimestamp ?? 0) >= since)
-    .filter((earlier) => String(earlier.author?.id ?? '') === botId || (!earlier.author?.bot && !earlier.webhookId))
-    .filter((earlier) => {
-      const text = String(earlier.content ?? '').trim();
-      return text && text !== TRUST_MARKER && !isCommandText(text, prefixes);
-    })
-    .sort((a, b) => (a.createdTimestamp ?? 0) - (b.createdTimestamp ?? 0))
-    .slice(-contextMessages);
 }
 
 /** Short anonymous labels: owner, bot, user-1, user-2... (no names, no IDs). */
@@ -313,66 +123,8 @@ function buildRequest({ owner, message, client, question, context }) {
   return body;
 }
 
-// ---- Answering ---------------------------------------------------------------------------------------------
-
-/** Sends `parts` as a reply (then follow-ups) that pings nobody; `components` go on the last one. */
-async function sendAnswer(message, parts, components = null) {
-  const list = (Array.isArray(parts) ? parts : [parts]).filter(Boolean);
-  let last = null;
-  for (const [index, content] of list.entries()) {
-    const payload = { content, allowedMentions: { parse: [], repliedUser: false } };
-    if (components && index === list.length - 1) payload.components = components;
-    last = index === 0
-      ? (await quietly(() => message.reply(payload))) || (await quietly(() => message.channel.send(payload)))
-      : await quietly(() => message.channel.send(payload));
-  }
-  return last;
-}
-
-function startTyping(channel) {
-  const tick = () => {
-    quietly(() => channel?.sendTyping?.());
-  };
-  tick();
-  const timer = setInterval(tick, TYPING_EVERY_MS);
-  timer.unref?.();
-  return { stop: () => clearInterval(timer) };
-}
-
-const MODEL_LIST_TTL_MS = 60 * 60_000;
-const WORKING_MODEL_MS = 10 * 60_000; // after a fallback model answered, new questions start with it this long
-
-/**
- * Models to try when the main one fails: GEMINI_FALLBACK_MODEL if set, then the chat models this key can use
- * (listed from the API once an hour), the main model left out. Never throws.
- */
-async function* fallbackModels({ state, apiKey, env, fetchImpl, model, log }) {
-  const seen = new Set([model]);
-  const configured = geminiFallbackModel(env);
-  if (configured && !seen.has(configured)) {
-    seen.add(configured);
-    yield configured;
-  }
-  const nowMs = Date.now();
-  try {
-    if (!state.modelList || nowMs - state.modelList.at > MODEL_LIST_TTL_MS) {
-      state.modelList = { at: nowMs, models: await listChatModels({ apiKey, fetchImpl }) };
-      log.info(`Gemini room: ${state.modelList.models.length} usable chat models found: ${state.modelList.models.join(', ') || 'none'}.`);
-    }
-  } catch (error) {
-    log.warn(`Gemini room: could not list the models (${error?.message}).`);
-    return;
-  }
-  for (const name of state.modelList.models) {
-    if (name && !seen.has(name)) {
-      seen.add(name);
-      yield name;
-    }
-  }
-}
-
 async function answer(message, client, context) {
-  const { log, state, apiKey, model, question, prefixes, fetchImpl, now } = context;
+  const { log, state, apiKey, model, env, question, prefixes, fetchImpl, now } = context;
   const userId = String(message.author.id);
   const slot = takeSlot(state, userId, now());
   if (!slot.ok) {
@@ -388,40 +140,10 @@ async function answer(message, client, context) {
     typing = startTyping(message.channel);
     const owner = isServerOwner(userId);
     const deadline = now() + GEMINI_LIMITS.timeoutMs;
-    const request = buildRequest({ owner, message, client, question, context: await roomContext(message, client, prefixes) });
-    // 404 (unknown model), 5xx (overloaded) and a slow model (timeout) are worth another model; a refused key, a 429 or a bad request are not.
-    const startModel = state.working && state.working.until > now() ? state.working.model : model;
-    const worthAnotherModel = (error) => error?.kind === 'timeout' || (error?.kind === 'http' && [404, 500, 502, 503, 504].includes(error.status));
-    const attemptMs = () => Math.max(1, Math.min(deadline - now(), GEMINI_LIMITS.attemptTimeoutMs));
-    const ask = async () => {
-      try {
-        const worked = readAnswer(await generateContent({ apiKey, model: startModel, body: request, timeoutMs: attemptMs() + 3000, fetchImpl }));
-        if (startModel === model) state.working = null;
-        return worked;
-      } catch (error) {
-        if (!worthAnotherModel(error)) throw error;
-        log.warn(`Gemini room: ${startModel} answered ${error.status ?? error.kind}${error.detail ? ` (${error.detail})` : ''}.`);
-        let last = error;
-        let tries = 0;
-        for await (const other of fallbackModels({ state, apiKey, env: context.env || process.env, fetchImpl, model: startModel, log })) {
-          if (deadline - now() < 3000 || tries >= 3) break;
-          tries += 1;
-          try {
-            const answer = readAnswer(await generateContent({ apiKey, model: other, body: request, timeoutMs: attemptMs(), fetchImpl }));
-            log.warn(`Gemini room: answered with ${other} instead of ${startModel}.`);
-            state.working = { model: other, until: now() + WORKING_MODEL_MS }; // start with it for a while, no waiting on the slow one
-            return answer;
-          } catch (retryError) {
-            last = retryError;
-            log.warn(`Gemini room: ${other} answered ${retryError?.status ?? retryError?.kind}${retryError?.detail ? ` (${retryError.detail})` : ''}.`);
-            if (!worthAnotherModel(retryError)) break;
-          }
-        }
-        throw last;
-      }
-    };
+    const request = buildRequest({ owner, message, client, question, context: await recentRoomMessages(message, client, prefixes) });
+    const ask = createAsker({ state, apiKey, model, env, fetchImpl, now, log, deadline });
 
-    let result = await ask();
+    let result = await ask(request);
     let pending = null;
     // Function calls only count for an owner: a member's request has no tools, so any call there is ignored.
     if (owner && result.calls.length && !result.blocked) {
@@ -437,7 +159,7 @@ async function answer(message, client, context) {
       request.contents.push({ role: 'user', parts: responses });
       request.toolConfig = { functionCallingConfig: { mode: 'NONE' } };
       try {
-        result = await ask();
+        result = await ask(request);
       } catch (error) {
         // The post still waits for its button; only the words around it are missing.
         if (!pending) throw error;
@@ -467,6 +189,7 @@ async function answer(message, client, context) {
 /**
  * messageCreate's Gemini room step. Resolves to true when the message was the room's (answered, or refused
  * with a short notice), so nothing else runs for it; false otherwise (another channel, no key, a command...).
+ * A message in the server's assistant room goes to handleAssistantRoomMessage (owners only; anyone else: false).
  * Never throws. `options` is for tests: env, fetchImpl, now, prefixes, log.
  */
 export async function handleGeminiRoomMessage(message, client, options = {}) {
@@ -474,6 +197,7 @@ export async function handleGeminiRoomMessage(message, client, options = {}) {
   let handled = false;
   try {
     if (!message?.guild || !message.author || message.author.bot || message.webhookId || message.system) return false;
+    if (await isAssistantRoomMessage(message, client)) return handleAssistantRoomMessage(message, client, options);
     const room = await getGeminiRoom(client, message.guild.id);
     if (!room.channelId || String(message.channelId ?? message.channel?.id ?? '') !== room.channelId) return false;
     const env = options.env || process.env;
