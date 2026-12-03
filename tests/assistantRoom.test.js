@@ -714,6 +714,15 @@ describe('Assistant room: actions wait for the owner\'s ✅', () => {
     assert.deepEqual(await getGeminiRoom(client, SECOND), { channelId: null, source: 'none' });
   });
 
+  test('a post whose preview does not fit one message is never armed (no cut-off preview)', async () => {
+    const { client, guild } = zenith();
+    const long = 'نص طويل '.repeat(300);
+    const asked = await ownerAsks(client, guild, 'ابعت نص طويل في general', [['post_message', { channel: 'general', text: long }]]);
+    assert.equal(asked.sent, null, 'no confirm buttons');
+    assert.equal(guild.general.sent.length, 0, 'nothing posted');
+    assert.ok(asked.message.replies.some((reply) => String(reply.content).includes('النص طويل أوي')), 'the owner is told to shorten it');
+  });
+
   test('❌ cancels and an unanswered preview expires: nothing runs', async () => {
     const { client, guild } = zenith();
     for (const how of ['cancel', 'expire']) {

@@ -31,6 +31,9 @@ import { getGeminiRoom } from './geminiRooms.js';
 import { clip, splitMessage, stripMentions } from './geminiText.js';
 
 const LABEL = 'Assistant room';
+// One Discord message holds 2000 characters; the preview of an action has to fit in it, whole.
+const PREVIEW_MAX_CHARS = 1900;
+const PREVIEW_TOO_LONG = '⚠️ النص طويل أوي ومش هينفع أعرضه كله في المعاينة، فمش هنفّذ حاجة. قصّره وابعته تاني.';
 
 const channelIdOf = (message) => String(message?.channelId ?? message?.channel?.id ?? '');
 
@@ -145,13 +148,18 @@ async function answer(message, client, context) {
       if (last) break;
     }
 
-    const pending = result.blocked ? null : toolContext.pending;
+    let pending = result.blocked ? null : toolContext.pending;
+    // The preview must show the whole action: when it does not fit one message, the action is not armed at all
+    // (a cut-off preview could hide part of the text that would be posted).
+    const preview = pending ? actionPreview(pending) : '';
+    const previewTooLong = Boolean(pending) && preview.length > PREVIEW_MAX_CHARS;
+    if (previewTooLong) pending = null;
     const said = result.blocked ? GEMINI_REPLIES.blocked : refs.mentions(stripMentions(result.text));
-    const text = said || (pending ? '' : GEMINI_REPLIES.error);
+    const text = previewTooLong ? PREVIEW_TOO_LONG : (said || (pending ? '' : GEMINI_REPLIES.error));
     const maxParts = GEMINI_LIMITS.maxReplyMessages;
     const parts = [
       ...splitMessage(text, { maxParts: pending ? maxParts - 1 : maxParts }),
-      ...(pending ? splitMessage(actionPreview(pending), { maxParts: 1 }) : []),
+      ...(pending ? [preview] : []),
     ];
     const sent = await sendAnswer(message, parts, pending ? [actionRow(message.id)] : null);
     if (pending && sent) armAction(sent, { pending, message, client });
