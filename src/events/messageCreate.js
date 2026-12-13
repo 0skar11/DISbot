@@ -22,6 +22,7 @@ import { handleArabicRoleShortcut, handleClearWarningsShortcut, handlePullMeShor
 import { handlePurgeMessage } from '../services/moderation/channelPurgeService.js';
 import { handleReportChannelMessage } from '../services/reportChannelService.js';
 import { handleBugsReportsMessage } from '../services/bugsReportsInbox.js';
+import { handleBatteryDockMessage } from '../services/batteryDockBugs.js';
 import { handleProtectedChannelMessage } from '../services/protectedChannelsService.js';
 import { handleEveryoneMention } from '../services/everyoneMentionGuardService.js';
 import { handleProofMessage, handleProofPinNotice } from '../services/moderation/proofMergeService.js';
@@ -93,6 +94,8 @@ export default {
       }
       if (await handleOwnerMentionSpam(message)) return;
       if (await handleForeignInviteLink(message)) return;
+      // #batterydock-bugs (`/bug setup`): every member message becomes a numbered report with a thread (no GitHub).
+      if (await handleBatteryDockMessage(message, client)) return;
       // #bugs-reports (staff): every message becomes a numbered report with a GitHub issue.
       if (await handleBugsReportsMessage(message, client)) return;
       if (await handleImageOnlyChannelMessage(message)) return;
