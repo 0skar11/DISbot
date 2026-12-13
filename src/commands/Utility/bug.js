@@ -14,7 +14,7 @@ const SOLVE_TEXT = {
   solved: (number) => `✅ بلاغ #${number} اتقفل.`,
   already: (number) => `ℹ️ بلاغ #${number} متقفل من قبل.`,
   missing: (number) => `❌ مفيش بلاغ #${number}.`,
-  forbidden: () => '❌ قفل البلاغات للأونر والرول المختارة بس.',
+  forbidden: () => '❌ قفل البلاغات للأدمن والأونر والرول المختارة بس.',
   'no-room': () => '❌ روم البلاغات مش متجهزة، اعمل `/bug setup` الأول.',
 };
 
@@ -57,7 +57,7 @@ export default {
         const { channel, created, missing, solverRoleId } = await setupBatteryDockRoom(client, guild, { solverRoleId: role?.id });
         const lines = [
           `✅ روم البلاغات ${created ? 'اتعملت' : 'جاهزة'}: <#${channel.id}>.`,
-          solverRoleId ? `🔧 اللي بيقفل البلاغات: الأونرز و <@&${solverRoleId}>.` : '🔧 اللي بيقفل البلاغات: الأونرز بس (اختار رول بـ `solver_role`).',
+          solverRoleId ? `🔧 اللي بيقفل البلاغات: الأدمنز والأونرز و <@&${solverRoleId}>.` : '🔧 اللي بيقفل البلاغات: الأدمنز والأونرز بس (اختار رول بـ `solver_role`).',
         ];
         if (missing.length) lines.push(`⚠️ البوت ناقصه صلاحيات في الروم: ${missing.join(', ')}`);
         return reply(lines.join('\n'));

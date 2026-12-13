@@ -242,7 +242,7 @@ describe('batterydock-bugs room', () => {
 
     const outsider = fakeInteraction({ guild, client: restarted, userId: MEMBER_ID, message: message.replies[0] });
     await solvedButton.execute(outsider, restarted, ['1']);
-    assert.match(outsider.replies[0].content, /للأونر والرول/);
+    assert.match(outsider.replies[0].content, /للأدمن والأونر والرول/);
     assert.equal((await getBatteryDockState(restarted, OTHER_GUILD)).reports[1].status, 'open');
 
     const solver = fakeInteraction({ guild, client: restarted, userId: SOLVER_ID, roles: [ROLE_ID], message: message.replies[0] });

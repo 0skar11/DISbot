@@ -86,9 +86,10 @@ export async function isBatteryDockRoom(client, channel) {
   return (await roomIdOf(client, channel.guild.id)) === channel.id;
 }
 
-/** Owners everywhere, and the role chosen at setup in its server. */
+/** Owners everywhere, any Administrator, and the role chosen at setup in its server. */
 export function canSolve(member, userId, state) {
   if (isServerOwner(userId)) return true;
+  if (member?.permissions?.has?.(PermissionFlagsBits.Administrator)) return true;
   const roleId = state?.solverRoleId;
   if (!roleId || !member) return false;
   const roles = member.roles;
