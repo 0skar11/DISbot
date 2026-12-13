@@ -281,8 +281,12 @@ export async function handleBatteryDockMessage(message, client = message.client)
     filesKept = false;
     posted = await send({ ...details, attachmentUrls: files.map((file) => file.url) }, []).catch(fail);
   }
-  if (posted && filesKept) {
-    await message.delete().catch((error) => logger.warn(`batterydock-bugs: could not delete the original of report #${report.number}: ${error.message}`));
+  if (posted) {
+    await message.delete().then(() => {
+      logger.info(`batterydock-bugs: deleted the original message for report #${report.number}.`);
+    }).catch((error) => {
+      logger.warn(`batterydock-bugs: could not delete the original of report #${report.number}: ${error.message}`);
+    });
   }
 
   await withState(client, guildId, async (state) => {
