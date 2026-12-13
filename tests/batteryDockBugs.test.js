@@ -40,7 +40,8 @@ function fakeChannel(guild, { id = snowflake(), name = BATTERYDOCK_CHANNEL_NAME,
   const byId = new Map();
   channel.messages = { fetch: async (messageId) => byId.get(messageId) || null };
   channel.send = async (payload) => {
-    const message = { id: snowflake(), payload, edits: [], channel };
+    const message = { id: snowflake(), payload, edits: [], channel, embeds: payload.embeds || [] };
+    message.delete = async () => {};
     message.edit = async (next) => { message.edits.push(next); message.payload = next; return message; };
     byId.set(message.id, message);
     channel.sent.push(message);
@@ -86,6 +87,8 @@ function memberMessage(channel, { authorId = MEMBER_ID, content = 'البطار�
     message.replies.push(posted);
     return posted;
   };
+  message.deleted = false;
+  message.delete = async () => { message.deleted = true; };
   return message;
 }
 
@@ -144,40 +147,37 @@ describe('batterydock-bugs room', () => {
     assert.equal(other.created.length, 0);
   });
 
-  test('member messages become numbered reports with a thread; bots, webhooks, system and threads are ignored', async () => {
+  test('member messages become numbered report embeds with no thread; bots, webhooks, system and replies are ignored', async () => {
     const { client, room } = await setup();
-    const first = memberMessage(room, { attachments: [{ url: 'https://cdn.example/a.png', name: 'a.png' }] });
+    const first = memberMessage(room, { attachments: [{ url: 'https://cdn.example/a.png', name: 'a.png', size: 10 }] });
     assert.equal(await handleBatteryDockMessage(first, client), true);
-    assert.equal(first.threads.length, 1);
-    assert.equal(first.threads[0].options.name, 'بلاغ #1');
-    assert.equal(first.replies.length, 1);
-    const reportPayload = first.replies[0].payload;
-    assert.match(reportPayload.content, /بلاغ #1\*\* — 🟠 مفتوح/);
-    assert.deepEqual(reportPayload.allowedMentions, { parse: [] });
-    assert.equal(reportPayload.components[0].toJSON().components[0].custom_id, `${SOLVED_BUTTON_ID}:1`);
+    assert.equal(first.threads.length, 0);
+    assert.equal(first.deleted, true);
+    const posted = room.sent.at(-1);
+    assert.match(posted.payload.embeds[0].title, /بلاغ #1 — مفتوح/);
+    assert.equal(posted.payload.files.length, 1);
+    assert.deepEqual(posted.payload.allowedMentions, { parse: [] });
+    assert.equal(posted.payload.components[0].toJSON().components[0].custom_id, `${SOLVED_BUTTON_ID}:1`);
 
+    const before = room.sent.length;
     for (const ignored of [
       memberMessage(room, { author: { id: '500000000000000001', bot: true } }),
       memberMessage(room, { webhookId: '600000000000000001' }),
       memberMessage(room, { system: true }),
       memberMessage(room, { content: '   ' }),
+      memberMessage(room, { reference: { messageId: posted.id }, mentions: { repliedUser: { id: BOT_ID } } }),
     ]) {
       assert.equal(await handleBatteryDockMessage(ignored, client), true);
-      assert.equal(ignored.threads.length + ignored.replies.length, 0);
+      assert.equal(ignored.deleted, false);
     }
-    const inThread = memberMessage({ ...room, id: snowflake(), isThread: () => true });
-    assert.equal(await handleBatteryDockMessage(inThread, client), false);
+    assert.equal(room.sent.length, before);
     const elsewhere = memberMessage(fakeChannel(room.guild, { name: 'general' }));
     assert.equal(await handleBatteryDockMessage(elsewhere, client), false);
 
-    const second = memberMessage(room);
-    await handleBatteryDockMessage(second, client);
+    await handleBatteryDockMessage(memberMessage(room), client);
     const state = await getBatteryDockState(client, BATTERY_X);
     assert.equal(state.counter, 2);
-    assert.equal(state.reports[1].status, 'open');
-    assert.equal(state.reports[1].attachments, 1);
-    assert.equal(state.reports[1].threadId, first.threads[0].id);
-    assert.equal(state.reports[1].reportMessageId, first.replies[0].id);
+    assert.equal(state.reports[1].reportMessageId, posted.id);
   });
 
   test('numbering is unique under concurrency, per server, and survives a restart', async () => {
@@ -187,18 +187,14 @@ describe('batterydock-bugs room', () => {
     const numbers = Object.keys((await getBatteryDockState(client, BATTERY_X)).reports).map(Number).sort((a, b) => a - b);
     assert.deepEqual(numbers, [1, 2, 3, 4, 5, 6]);
 
-    // A restart: the in-memory cache is gone, the database stays.
     resetBatteryDockCache();
     const restarted = { user: { id: BOT_ID }, db: fakeDb(store) };
-    const after = memberMessage(room);
-    await handleBatteryDockMessage(after, restarted);
-    assert.equal(after.threads[0].options.name, 'بلاغ #7');
+    await handleBatteryDockMessage(memberMessage(room), restarted);
+    assert.match(room.sent.at(-1).payload.embeds[0].title, /#7/);
 
-    // A second server counts from 1 on its own.
     const other = await setup(OTHER_GUILD, { store });
-    const otherMessage = memberMessage(other.room);
-    await handleBatteryDockMessage(otherMessage, other.client);
-    assert.equal(otherMessage.threads[0].options.name, 'بلاغ #1');
+    await handleBatteryDockMessage(memberMessage(other.room), other.client);
+    assert.match(other.room.sent.at(-1).payload.embeds[0].title, /#1/);
   });
 
   test('the room is not the #bugs-reports GitHub flow', async () => {
@@ -211,7 +207,7 @@ describe('batterydock-bugs room', () => {
     const { client, guild, room } = await setup();
     const message = memberMessage(room);
     await handleBatteryDockMessage(message, client);
-    const report = message.replies[0];
+    const report = room.sent.at(-1);
 
     const denied = await solveBatteryDockReport(client, guild, { number: 1, user: { id: MEMBER_ID }, member: member() });
     assert.equal(denied.status, 'forbidden');
@@ -221,34 +217,30 @@ describe('batterydock-bugs room', () => {
       solveBatteryDockReport(client, guild, { number: 1, user: { id: OWNER_ID }, member: member() }),
     ]);
     assert.deepEqual(results.map((r) => r.status).sort(), ['already', 'solved']);
-    const notices = room.sent.filter((sent) => /المشكلة #1 اتحلت/.test(sent.payload.content || ''));
+    const notices = room.sent.filter((sent) => /البلاغ #1 اتحل/.test(sent.payload.content || ''));
     assert.equal(notices.length, 1, 'one notice only');
-    assert.match(notices[0].payload.content, /^✅ المشكلة #1 اتحلت <@200000000000000001>\n📝 اتصلحت @everyone$/);
+    assert.match(notices[0].payload.content, /^<@200000000000000001> ✅ البلاغ #1 اتحل\n📝 اتصلحت @everyone$/);
     assert.deepEqual(notices[0].payload.allowedMentions, { parse: [], users: [MEMBER_ID] });
     assert.equal(report.edits.length, 1);
-    assert.match(report.edits[0].content, /✅ اتحل/);
+    assert.match(report.edits[0].embeds[0].title, /اتحل/);
     assert.equal(report.edits[0].components[0].toJSON().components[0].disabled, true);
     assert.equal((await solveBatteryDockReport(client, guild, { number: 9, user: { id: OWNER_ID } })).status, 'missing');
     assert.equal((await getBatteryDockState(client, BATTERY_X)).reports[1].status, 'solved');
   });
 
-  test('the Solved button works after a restart and re-checks who presses it', async () => {
+  test('anyone can press the Solved button, also after a restart', async () => {
     const store = new Map();
     const { guild, room, client } = await setup(OTHER_GUILD, { store });
-    const message = memberMessage(room);
-    await handleBatteryDockMessage(message, client);
+    await handleBatteryDockMessage(memberMessage(room), client);
+    const posted = room.sent.at(-1);
     resetBatteryDockCache();
     const restarted = { user: { id: BOT_ID }, db: fakeDb(store) };
 
-    const outsider = fakeInteraction({ guild, client: restarted, userId: MEMBER_ID, message: message.replies[0] });
-    await solvedButton.execute(outsider, restarted, ['1']);
-    assert.match(outsider.replies[0].content, /للأدمن والأونر والرول/);
-    assert.equal((await getBatteryDockState(restarted, OTHER_GUILD)).reports[1].status, 'open');
-
-    const solver = fakeInteraction({ guild, client: restarted, userId: SOLVER_ID, roles: [ROLE_ID], message: message.replies[0] });
-    await solvedButton.execute(solver, restarted, ['1']);
-    assert.match(solver.replies.at(-1).content, /بلاغ #1 اتقفل/);
-    const again = fakeInteraction({ guild, client: restarted, userId: OWNER_ID, message: message.replies[0] });
+    const anyone = fakeInteraction({ guild, client: restarted, userId: MEMBER_ID, message: posted });
+    await solvedButton.execute(anyone, restarted, ['1']);
+    assert.match(anyone.replies.at(-1).content, /بلاغ #1 اتقفل/);
+    assert.equal((await getBatteryDockState(restarted, OTHER_GUILD)).reports[1].status, 'solved');
+    const again = fakeInteraction({ guild, client: restarted, userId: OWNER_ID, message: posted });
     await solvedButton.execute(again, restarted, ['1']);
     assert.match(again.replies.at(-1).content, /متقفل من قبل/);
   });

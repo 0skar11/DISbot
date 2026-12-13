@@ -1,24 +1,26 @@
 // batteryDockBugs.js — the #batterydock-bugs room (X-BatteryDock project, made for Battery-X; works in every server).
 //
-// `/bug setup` (Administrator) finds or makes the room and picks the role that may close reports. Every member
-// message posted there becomes report #N (numbered per server): the member's message stays as it is (with its
-// files), the bot replies with `🐞 بلاغ #N — مفتوح` and a ✅ button, and opens a thread on the message for details
-// and screenshots. The owners (serverOwners.js) and the chosen role close a report with the button or
-// `/bug solved <number> [note]`: the reply turns to solved and the room gets `✅ المشكلة #N اتحلت`, mentioning the
-// reporter only. `/bug list` shows the open ones. Everything is kept in client.db (one key per server), so the
-// numbering, the reports and the button survive a restart. The bot needs no Embed Links, Attach Files or Manage
-// Messages here: the reports are plain text and the member's own message keeps the files.
+// Works like #bugs-reports (bugsReportsInbox.js): every member message becomes report #N (numbered per server); the
+// bot posts it as an embed `🐞 بلاغ #N — مفتوح` with the files uploaded again and a ✅ Solved button, then deletes
+// the member's message. No threads. Anyone may press the button; `/bug solved <number> [note]` stays for the
+// owners, Administrators and the role chosen with `/bug setup`. A closed report's embed turns green and the reporter
+// gets a short ping that deletes itself. Replies to the bot's messages are chat. Nothing goes to GitHub.
+// Everything is kept in client.db (one key per server), so numbering, reports and buttons survive a restart.
 
-import { ButtonBuilder, ButtonStyle, ActionRowBuilder, ChannelType, PermissionFlagsBits, ThreadAutoArchiveDuration } from 'discord.js';
+import { ButtonBuilder, ButtonStyle, ActionRowBuilder, ChannelType, PermissionFlagsBits } from 'discord.js';
 import { isServerOwner } from '../config/serverOwners.js';
 import { Mutex } from '../utils/mutex.js';
 import { logger } from '../utils/logger.js';
+import { buildBugReportEmbed, pickReuploads } from './bugsReportsInbox.js';
 
 export const BATTERYDOCK_CHANNEL_NAME = 'batterydock-bugs';
 export const SOLVED_BUTTON_ID = 'bdbug_solved';
 export const MAX_NOTE_LENGTH = 500;
 const PREVIEW_LENGTH = 80;
 const MESSAGE_LIMIT = 2000;
+const SOLVED_COLOR = 0x2ecc71;
+export const NOTICE_DELETE_MS = 5_000;
+const FOOTER = 'X-BatteryDock bugs';
 const TOPIC = '🐞 بلاغات مشاكل X-BatteryDock | Report X-BatteryDock bugs here';
 
 /** What the bot needs in the room; Manage Channels only when the room has to be made. */
@@ -26,8 +28,9 @@ export const ROOM_PERMISSIONS = {
   ViewChannel: PermissionFlagsBits.ViewChannel,
   SendMessages: PermissionFlagsBits.SendMessages,
   ReadMessageHistory: PermissionFlagsBits.ReadMessageHistory,
-  CreatePublicThreads: PermissionFlagsBits.CreatePublicThreads,
-  SendMessagesInThreads: PermissionFlagsBits.SendMessagesInThreads,
+  EmbedLinks: PermissionFlagsBits.EmbedLinks,
+  AttachFiles: PermissionFlagsBits.AttachFiles,
+  ManageMessages: PermissionFlagsBits.ManageMessages,
 };
 
 const stateKey = (guildId) => `batterydockBugs:${guildId}`;
@@ -109,9 +112,9 @@ export function buildGuide(solverRoleId) {
     'لو لقيت مشكلة في X-BatteryDock اكتبها هنا في رسالة، وحط صورة لو تقدر.',
     'Found a bug in X-BatteryDock? Post it here in one message, with a screenshot if you can.',
     '',
-    '🔢 كل رسالة بتبقى بلاغ برقمه (#1، #2...) وليها ثريد تكمل فيه التفاصيل والصور.',
-    'Every message becomes a numbered report with its own thread for details and screenshots.',
-    `✅ لما المشكلة تتحل هنكتب هنا ونمنشنك. ${solverRoleId ? `(اللي بيقفل البلاغات: <@&${solverRoleId}>)` : ''}`.trim(),
+    '🔢 كل رسالة بتبقى بلاغ برقمه (#1، #2...). للكلام على بلاغ اعمل ريبلاي عليه.',
+    'Every message becomes a numbered report. Reply to a report to talk about it.',
+    '✅ لما المشكلة تتحل حد يدوس Solved تحت البلاغ، وصاحبه بيتمنشن.',
   ].join('\n');
 }
 
@@ -120,32 +123,29 @@ const preview = (text) => {
   return line.length > PREVIEW_LENGTH ? `${line.slice(0, PREVIEW_LENGTH - 1)}…` : line;
 };
 
-export function buildReportPayload(report) {
-  const solved = report.status === 'solved';
-  const lines = [
-    `🐞 **بلاغ #${report.number}** — ${solved ? '✅ اتحل' : '🟠 مفتوح'}`,
-    `المُبلِّغ: <@${report.reporterId}>`,
-  ];
-  if (report.attachments) lines.push(`📎 ${report.attachments} مرفقات في الرسالة`);
-  if (report.threadId) lines.push(`🧵 التفاصيل والصور في <#${report.threadId}>`);
-  if (solved) {
-    lines.push(`اتقفل بواسطة <@${report.solvedBy}> <t:${Math.floor((report.solvedAt || Date.now()) / 1000)}:R>`);
-    if (report.note) lines.push(`📝 ${report.note}`);
-  }
-  const button = new ButtonBuilder()
-    .setCustomId(`${SOLVED_BUTTON_ID}:${report.number}`)
-    .setStyle(solved ? ButtonStyle.Secondary : ButtonStyle.Success)
-    .setLabel(solved ? 'Solved' : 'Solved ✅')
-    .setDisabled(solved);
+const solvedRow = (report) => new ActionRowBuilder().addComponents(new ButtonBuilder()
+  .setCustomId(`${SOLVED_BUTTON_ID}:${report.number}`)
+  .setStyle(report.status === 'solved' ? ButtonStyle.Secondary : ButtonStyle.Success)
+  .setLabel(report.status === 'solved' ? 'Solved' : 'Solved ✅')
+  .setDisabled(report.status === 'solved'));
+
+/** The embed of a closed report: the posted one turned green, with who closed it and the note. */
+export function buildSolvedEmbed(report, posted) {
+  const data = posted?.toJSON?.() || posted?.data || posted || {};
+  const extra = [`✅ اتقفل بواسطة <@${report.solvedBy}> <t:${Math.floor((report.solvedAt || Date.now()) / 1000)}:F>`];
+  if (report.note) extra.push(`📝 ${report.note}`);
+  const base = String(data.description || report.preview || '').slice(0, 3400);
   return {
-    content: lines.join('\n').slice(0, MESSAGE_LIMIT),
-    components: [new ActionRowBuilder().addComponents(button)],
-    allowedMentions: { parse: [] },
+    ...data,
+    color: SOLVED_COLOR,
+    title: `✅ بلاغ #${report.number} — اتقفل (اتحل)`,
+    description: [base, '', ...extra].join('\n'),
+    footer: data.footer || { text: FOOTER },
   };
 }
 
 export function buildSolvedNotice(report) {
-  const lines = [`✅ المشكلة #${report.number} اتحلت <@${report.reporterId}>`];
+  const lines = [`<@${report.reporterId}> ✅ البلاغ #${report.number} اتحل`];
   if (report.note) lines.push(`📝 ${report.note}`);
   return { content: lines.join('\n').slice(0, MESSAGE_LIMIT), allowedMentions: { parse: [], users: [report.reporterId] } };
 }
@@ -219,6 +219,12 @@ export async function handleBatteryDockMessage(message, client = message.client)
   if (message.author?.bot || message.webhookId || message.system || message.author?.id === client?.user?.id) return true;
   const attachments = attachmentCount(message);
   if (!attachments && !(message.content || '').trim()) return true;
+  // A reply to one of the bot's messages (a report or the guide) is just chat, like in #bugs-reports.
+  if (message.reference?.messageId) {
+    const repliedId = message.mentions?.repliedUser?.id
+      ?? (await message.fetchReference?.().catch(() => null))?.author?.id;
+    if (repliedId && repliedId === client?.user?.id) return true;
+  }
   if (!dbReady(client)) {
     logger.warn(`batterydock-bugs: database down, report from ${message.author?.id} in ${message.guild.id} not recorded.`);
     return true;
@@ -236,7 +242,6 @@ export async function handleBatteryDockMessage(message, client = message.client)
         channelId: message.channel.id,
         sourceMessageId: message.id,
         reportMessageId: null,
-        threadId: null,
         status: 'open',
         createdAt: message.createdTimestamp || Date.now(),
         preview: preview(message.content),
@@ -250,34 +255,39 @@ export async function handleBatteryDockMessage(message, client = message.client)
     return true;
   }
 
-  const thread = await message.startThread?.({
-    name: `بلاغ #${report.number}`.slice(0, 100),
-    autoArchiveDuration: ThreadAutoArchiveDuration.OneWeek,
-    reason: `X-BatteryDock bug report #${report.number}`,
-  }).catch((error) => {
-    logger.warn(`batterydock-bugs: could not open the thread of report #${report.number}: ${error.message}`);
-    return null;
+  const files = [...(message.attachments?.values?.() || [])];
+  const { uploads, linksOnly } = pickReuploads(files);
+  const details = {
+    number: report.number,
+    reporter: message.author,
+    channel: message.channel,
+    content: message.content,
+    createdTimestamp: message.createdTimestamp,
+  };
+  const send = (embedDetails, attached) => message.channel.send({
+    embeds: [{ ...buildBugReportEmbed(embedDetails), footer: { text: FOOTER } }],
+    ...(attached.length ? { files: attached.map((file) => ({ attachment: file.url, name: file.name })) } : {}),
+    components: [solvedRow(report)],
+    allowedMentions: { parse: [] },
   });
-  if (thread) {
-    report.threadId = thread.id;
-    await thread.send({
-      content: `🧵 كمّل هنا تفاصيل بلاغ #${report.number} وحط الصور. Add details and screenshots for report #${report.number} here.`,
-      allowedMentions: { parse: [] },
-    }).catch(() => {});
+  const fail = (error) => {
+    logger.error(`batterydock-bugs: could not post report #${report.number}: ${error.message}`);
+    return null;
+  };
+  let filesKept = !linksOnly.length;
+  let posted = await send({ ...details, uploadedNames: uploads.map((file) => file.name || 'file'), attachmentUrls: linksOnly.map((file) => file.url) }, uploads).catch(fail);
+  // The files could not be uploaded again: post with links and keep the member's message.
+  if (!posted && uploads.length) {
+    filesKept = false;
+    posted = await send({ ...details, attachmentUrls: files.map((file) => file.url) }, []).catch(fail);
   }
-
-  const payload = buildReportPayload(report);
-  const posted = await message.reply({ ...payload, failIfNotExists: false })
-    .catch(() => message.channel.send(payload))
-    .catch((error) => {
-      logger.error(`batterydock-bugs: could not post report #${report.number}:`, error);
-      return null;
-    });
+  if (posted && filesKept) {
+    await message.delete().catch((error) => logger.warn(`batterydock-bugs: could not delete the original of report #${report.number}: ${error.message}`));
+  }
 
   await withState(client, guildId, async (state) => {
     const saved = state.reports[report.number];
     if (!saved) return null;
-    saved.threadId = report.threadId;
     saved.reportMessageId = posted?.id || null;
     return { save: true };
   }).catch((error) => logger.error(`batterydock-bugs: could not save report #${report.number}:`, error));
@@ -289,12 +299,12 @@ export async function handleBatteryDockMessage(message, client = message.client)
  * Closes report #number. Returns `{ status }`: 'solved', 'already', 'missing', 'forbidden' or 'no-room'.
  * Only the first close edits the report and posts the notice (idempotent, safe when two press at once).
  */
-export async function solveBatteryDockReport(client, guild, { number, user, member, note, reportMessage } = {}) {
+export async function solveBatteryDockReport(client, guild, { number, user, member, note, reportMessage, anyone = false } = {}) {
   if (!dbReady(client)) throw new Error('database unavailable');
   const cleanNote = String(note || '').trim().slice(0, MAX_NOTE_LENGTH) || null;
   const result = await withState(client, guild.id, async (state) => {
     if (!state.channelId) return { status: 'no-room' };
-    if (!canSolve(member, user.id, state)) return { status: 'forbidden' };
+    if (!anyone && !canSolve(member, user.id, state)) return { status: 'forbidden' };
     const report = state.reports[number];
     if (!report) return { status: 'missing' };
     if (report.status === 'solved') return { status: 'already', report };
@@ -310,12 +320,13 @@ export async function solveBatteryDockReport(client, guild, { number, user, memb
   const channel = guild.channels.cache.get(report.channelId) || await guild.channels.fetch(report.channelId).catch(() => null);
   const message = reportMessage || (report.reportMessageId ? await channel?.messages?.fetch(report.reportMessageId).catch(() => null) : null);
   if (message) {
-    await message.edit(buildReportPayload(report))
+    await message.edit({ content: '', embeds: [buildSolvedEmbed(report, message.embeds?.[0])], components: [solvedRow(report)], allowedMentions: { parse: [] } })
       .catch((error) => logger.warn(`batterydock-bugs: could not edit report #${report.number}: ${error.message}`));
   }
   if (channel) {
-    await channel.send(buildSolvedNotice(report))
-      .catch((error) => logger.warn(`batterydock-bugs: could not announce report #${report.number}: ${error.message}`));
+    const notice = await channel.send(buildSolvedNotice(report))
+      .catch((error) => { logger.warn(`batterydock-bugs: could not announce report #${report.number}: ${error.message}`); return null; });
+    if (notice) setTimeout(() => notice.delete?.().catch(() => {}), NOTICE_DELETE_MS).unref?.();
   }
   logger.info(`batterydock-bugs: report #${report.number} in ${guild.name} solved by ${user.id}.`);
   return { status: 'solved', report };
